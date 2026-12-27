@@ -13,6 +13,10 @@ function crearCrm(opts = {}) {
   const token = String(opts.token || process.env.CRM_TOKEN || "").trim();
   const secreto = String(opts.hmacSecret || process.env.CRM_HMAC_SECRET || "").trim();
   const timeoutMs = Number(opts.timeoutMs || 6000);
+  // Esperas entre reintentos cuando el CRM tarda o no contesta (antes el mensaje se perdia sin avisar).
+  const esperas = opts.esperasMs || [5000, 30000, 120000];
+  const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+  const pasajero = (r) => !r.ok && !r.skipped && (r.status === 0 || r.status === 429 || r.status >= 500);
   const activo = () => Boolean(base && token);
 
   async function pedir(method, ruta, body, extra = {}) {
@@ -34,14 +38,35 @@ function crearCrm(opts = {}) {
     }
   }
 
+  const filas = new Map(); // ticket -> ultimo envio en curso (los mensajes llegan en orden aunque uno se reintente)
+  async function enviarMensaje(ticketId, body) {
+    const ruta = `/v1/soporte/tickets/${ticketId}/mensajes`;
+    const desde = Date.now() - 60000;
+    let r = await pedir("POST", ruta, body);
+    for (const ms of esperas) {
+      if (!pasajero(r)) return r;
+      await dormir(ms);
+      // Un timeout no dice si el CRM lo guardo: se mira antes de repetir para no duplicarlo.
+      const v = await pedir("GET", ruta);
+      if (!v.ok) { if (!pasajero(v)) return v; r = v; continue; }
+      const ya = ((v.data && v.data.items) || []).some((m) => m.direction === body.direction && String(m.body || "").trim() === body.mensaje.trim() && Date.parse(m.created_at) >= desde);
+      if (ya) return { ok: true, status: 200, data: null, yaEstaba: true };
+      r = await pedir("POST", ruta, body);
+    }
+    if (!r.ok) console.warn("[CRM] mensaje perdido tras los reintentos");
+    return r;
+  }
+
   const tickets = new Map(); // canal -> id del ticket en el CRM (cache de la sesion)
   return {
     activo,
     // Idempotente por canal: tras un reinicio devuelve el mismo ticket, asi no hace falta guardar nada en Discord.
     async ticketDe(canalId, { discordId, pedido, nombre, motivo, lang } = {}) {
       if (tickets.has(canalId)) return tickets.get(canalId);
-      const r = await pedir("POST", "/v1/soporte/tickets",
+      const abrir = () => pedir("POST", "/v1/soporte/tickets",
         { canal_id: canalId, discord_id: discordId, pedido, nombre, motivo, lang }, { "Idempotency-Key": `${canalId}:abierto` });
+      let r = await abrir();
+      for (const ms of esperas) { if (!pasajero(r)) break; await dormir(ms); r = await abrir(); } // repetir es seguro: misma clave
       const id = r.ok && r.data ? r.data.ticket_id || r.data.id : null;
       if (id) tickets.set(canalId, id);
       return id;
@@ -49,7 +74,11 @@ function crearCrm(opts = {}) {
     // direccion: in (cliente), out (equipo o bot). auto=true para lo que escribe el bot.
     mensaje(ticketId, { texto, direccion = "in", autor, auto = false }) {
       if (!ticketId || !String(texto || "").trim()) return Promise.resolve({ ok: false, skipped: true });
-      return pedir("POST", `/v1/soporte/tickets/${ticketId}/mensajes`, { mensaje: String(texto).slice(0, 4000), direction: direccion, autor, auto });
+      const body = { mensaje: String(texto).slice(0, 4000), direction: direccion, autor, auto };
+      const envio = (filas.get(ticketId) || Promise.resolve()).then(() => enviarMensaje(ticketId, body));
+      filas.set(ticketId, envio);
+      envio.finally(() => { if (filas.get(ticketId) === envio) filas.delete(ticketId); });
+      return envio;
     },
     cerrar(ticketId, { estado = "resolved", solucion, cerradoPor } = {}) {
       if (!ticketId) return Promise.resolve({ ok: false, skipped: true });

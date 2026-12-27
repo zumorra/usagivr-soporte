@@ -10,6 +10,7 @@
 
 const cp = require("node:child_process");
 const os = require("node:os");
+const { buscarTemas, resumenParaIA } = require("./kb");
 
 const TIMEOUT_MS = 25000; // por peticion HTTP
 const PRESUPUESTO_MS = 100000; // tope total por respuesta: el cliente no se queda esperando
@@ -45,7 +46,36 @@ let ultimaPolli = 0;
 let filaPolli = Promise.resolve();
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function pollinations(cfg, mensajes) {
+// Pollinations gratis corta en 16.000 caracteres y el prompt completo ronda 40.000: sin recortar, este
+// respaldo fallaba siempre (HTTP 413). Se quitan los ejemplos de tono, se dejan solo las guias que tocan
+// lo que pregunta el cliente y, si aun no cabe, se sueltan los mensajes mas viejos de la charla.
+const TOPE_POLLI = 15000;
+function recortar(mensajes, tope = TOPE_POLLI) {
+  const largo = (ms) => ms.reduce((n, m) => n + m.content.length, 0);
+  if (largo(mensajes) <= tope) return mensajes;
+  const [sis, ...resto] = mensajes.map((m) => ({ ...m }));
+  const lang = ["es", "en"].find((l) => sis.content.includes(resumenParaIA(l)));
+  const ultimos = resto.filter((m) => m.role === "user").slice(-2).map((m) => m.content).join("\n");
+  let guias = [];
+  if (lang) {
+    guias = buscarTemas(ultimos, 3).map((t) => `## [${t.id}] ${t.titulo[lang]}\n- ${t.pasos[lang].join("\n- ")}`);
+    sis.content = sis.content.replace(resumenParaIA(lang), () => "@@GUIAS@@");
+  }
+  sis.content = sis.content.replace(/\n\nEXAMPLES OF THE TONE WE WANT[\s\S]*?(?=\n\nKNOWLEDGE:)/, "");
+  const con = (g) => ({ ...sis, content: sis.content.replace("@@GUIAS@@", () => g.join("\n\n") || "(no guide matches: do not guess, ask one short question)") });
+  while (guias.length > 1 && largo([con(guias), ...resto.slice(-3)]) > tope) guias.pop();
+  // Se van primero los mas viejos, menos el formulario del ticket (el primero) y el ultimo mensaje.
+  while (resto.length > 2 && largo([con(guias), ...resto]) > tope) resto.splice(1, 1);
+  // Una sola guia muy larga puede no caber: se corta por el final antes que pasarse del tope.
+  const sobra = largo([con(guias), ...resto]) - tope;
+  if (sobra > 0 && guias.length) guias = [guias[0].slice(0, Math.max(0, guias[0].length - sobra))];
+  // El modelo de respaldo olvida el idioma si la orden queda lejos: se repite al final.
+  const fin = lang ? [{ role: "system", content: `Reply only in ${lang === "es" ? "Spanish" : "English"}.` }] : [];
+  return [con(guias), ...resto, ...fin];
+}
+
+async function pollinations(cfg, mensajesLargos) {
+  const mensajes = recortar(mensajesLargos);
   const cuerpo = JSON.stringify({ model: cfg.pollinations_modelo, messages: mensajes, max_tokens: cfg.max_tokens });
   const turno = filaPolli.then(async () => {
     const falta = ultimaPolli + ESPACIO_POLLI_MS - Date.now();
@@ -90,7 +120,7 @@ async function opencode(cfg, mensajes) {
       let stdout = "", stderr = "";
       h.stdout.on("data", (b) => { stdout += b; });
       h.stderr.on("data", (b) => { stderr += b; });
-      const t = setTimeout(() => h.kill("SIGKILL"), 40000);
+      const t = setTimeout(() => h.kill("SIGKILL"), 30000);
       h.on("error", (error) => { clearTimeout(t); resolve({ error, stdout, stderr }); });
       h.on("close", () => { clearTimeout(t); resolve({ stdout, stderr }); });
     });
@@ -162,4 +192,4 @@ async function responder(cfg, mensajes) {
   throw new Error(`ninguna IA respondio (${fallos.join(" | ")})`);
 }
 
-module.exports = { responder, verFotos };
+module.exports = { responder, verFotos, recortar };
